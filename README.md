@@ -27,7 +27,17 @@ Walk a directory recursively (skips hidden dirs, `__pycache__`, `node_modules`, 
 python3 tokw.py -r src --ext .py,.md
 ```
 
-Set a context budget and get machine-readable output:
+Extensions filter files found during directory walks only; explicitly named files and stdin bypass the filter. Files that resolve to the same real path are counted once, using the first path encountered.
+
+Read stdin with `-`; it can be mixed with files and is counted only once. Binary stdin is skipped using the same null-byte check as files:
+
+```bash
+cat debug.log | python3 tokw.py - notes.md
+```
+
+Show the version with `python3 tokw.py --version`.
+
+Set a positive context budget and get machine-readable output:
 
 ```bash
 python3 tokw.py -r . --budget 200000 --json
@@ -47,7 +57,9 @@ src/utils.py                     8902        2226
 TOTAL: 25265 est. tokens = 12.6% of budget (200000)
 ```
 
-Exit code is always 0 — this is informational. Exit code 2 means a path couldn't be read.
+Add `--fail-over-budget` to return a failure when the total exceeds the budget; it also works with `--json` and still prints the output.
+
+Exit codes: 0 on success (including over budget by default), 1 only when `--fail-over-budget` is set and the total exceeds the budget, and 2 for invalid arguments or unreadable paths.
 
 ## How the estimate works
 
