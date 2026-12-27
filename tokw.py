@@ -10,13 +10,16 @@ Token estimate heuristic (approximate, not a real tokenizer):
     - every other character counts as 1/4 token
 The per-file total is rounded to the nearest whole token.
 
-Exit codes: 0 always (informational); 2 on an unreadable path.
+Exit codes: 0 normally; 1 when requested and over budget; 2 on errors.
 """
 
 import argparse
 import json
 import os
+import re
 import sys
+
+__version__ = "0.2.0"
 
 # Unicode blocks treated as "CJK-ish": each character ~= 1 token.
 _CJK_RANGES = (
@@ -50,6 +53,10 @@ _CJK_RANGES = (
     (0x30000, 0x3134F),  # Extensions J/K
 )
 
+_CJK_PATTERN = re.compile("[" + "".join(
+    chr(lo) + "-" + chr(hi) for lo, hi in _CJK_RANGES
+) + "]")
+
 _SKIP_DIRS = {"__pycache__", "node_modules", ".git"}
 
 
@@ -60,16 +67,18 @@ def is_cjk(ch):
 
 def estimate_tokens(text):
     """Return the rounded token estimate for a text string."""
-    total = 0.0
-    for ch in text:
-        total += 1.0 if is_cjk(ch) else 0.25
-    return int(round(total))
+    cjk_count = len(_CJK_PATTERN.findall(text))
+    return round(cjk_count + (len(text) - cjk_count) * 0.25)
 
 
 def read_text(path):
     """Read a file, skipping binaries (null-byte sniffing). Returns None for binary."""
     with open(path, "rb") as f:
         raw = f.read()
+    return decode_text(raw)
+
+
+def decode_text(raw):
     if b"\x00" in raw:
         return None
     # No UTF-16 fallback: almost any even-length byte string "successfully"
@@ -77,7 +86,7 @@ def read_text(path):
     # latin-1 files by ~40%. (Genuine UTF-16 text has null bytes and is
     # already skipped as binary above.)
     try:
-        return raw.decode("utf-8")
+        return raw.decode("utf-8-sig")
     except UnicodeDecodeError:
         return raw.decode("latin-1")
 
@@ -85,10 +94,17 @@ def read_text(path):
 def collect_files(paths, exts):
     """Expand CLI path args into a list of files (recursive walk for -r)."""
     files = []
+    seen = set()
+
+    def add(path):
+        key = ("stdin",) if path == "-" else ("file", os.path.realpath(path))
+        if key not in seen:
+            seen.add(key)
+            files.append(path)
+
     for path in paths:
-        if os.path.isfile(path):
-            if exts is None or os.path.splitext(path)[1].lower() in exts:
-                files.append(path)
+        if path == "-" or os.path.isfile(path):
+            add(path)
         elif os.path.isdir(path):
             for root, dirs, names in os.walk(path):
                 # Skip hidden dirs, __pycache__, node_modules, .git
@@ -101,7 +117,7 @@ def collect_files(paths, exts):
                         continue
                     fp = os.path.join(root, name)
                     if exts is None or os.path.splitext(name)[1].lower() in exts:
-                        files.append(fp)
+                        add(fp)
         else:
             print("tokw: cannot read %r: not a file or directory" % path,
                   file=sys.stderr)
@@ -114,13 +130,13 @@ def weigh(paths, exts):
     rows = []
     for path in collect_files(paths, exts):
         try:
-            text = read_text(path)
+            text = decode_text(sys.stdin.buffer.read()) if path == "-" else read_text(path)
         except OSError as exc:
             print("tokw: cannot read %r: %s" % (path, exc), file=sys.stderr)
             sys.exit(2)
         if text is None:  # binary, skipped
             continue
-        rows.append((path, len(text), estimate_tokens(text)))
+        rows.append(("<stdin>" if path == "-" else path, len(text), estimate_tokens(text)))
     return rows
 
 
@@ -143,20 +159,33 @@ def render_table(rows, budget):
     return lines, total
 
 
+def positive_int(value):
+    try:
+        number = int(value)
+    except ValueError:
+        raise argparse.ArgumentTypeError("budget must be a positive integer")
+    if number <= 0:
+        raise argparse.ArgumentTypeError("budget must be a positive integer")
+    return number
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(
         prog="tokw",
         description="Weigh files in tokens before pasting them into an agent's context.",
     )
-    ap.add_argument("paths", nargs="+", help="files or directories")
+    ap.add_argument("--version", action="version", version="%(prog)s " + __version__)
+    ap.add_argument("paths", nargs="+", help="files, directories, or - for stdin")
     ap.add_argument("-r", "--recursive", action="store_true",
                     help="walk directories recursively")
     ap.add_argument("--ext", default=None,
-                    help="comma-separated extensions to include, e.g. .py,.md")
-    ap.add_argument("--budget", type=int, default=200000,
+                    help="extensions for directory walks only, e.g. .py,.md; explicit files bypass this filter")
+    ap.add_argument("--budget", type=positive_int, default=200000,
                     help="context budget in tokens (default 200000)")
     ap.add_argument("--json", action="store_true",
                     help="machine-readable JSON output")
+    ap.add_argument("--fail-over-budget", action="store_true",
+                    help="exit 1 if total estimated tokens exceed the budget")
     args = ap.parse_args(argv)
 
     paths = args.paths
@@ -168,8 +197,10 @@ def main(argv=None):
             sys.exit(2)
 
     exts = None
-    if args.ext:
+    if args.ext is not None:
         exts = {e.strip().lower() for e in args.ext.split(",") if e.strip()}
+        if not exts:
+            ap.error("--ext must contain at least one extension")
         exts = {e if e.startswith(".") else "." + e for e in exts}
 
     rows = weigh(paths, exts)
@@ -196,7 +227,7 @@ def main(argv=None):
     else:
         lines, _ = render_table(rows, args.budget)
         print("\n".join(lines))
-    return 0
+    return 1 if args.fail_over_budget and total > args.budget else 0
 
 
 if __name__ == "__main__":
